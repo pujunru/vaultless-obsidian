@@ -19,23 +19,16 @@ fn run() -> Result<()> {
         .canonicalize()
         .with_context(|| format!("Path does not exist or is inaccessible: {}", args[1]))?;
 
-    let basename = target
-        .file_name()
-        .context("Target path has no file name component")?
-        .to_string_lossy()
-        .into_owned();
-
     // Open managed vault, clean up any orphaned sessions from prior crashes
     let vault = vault::Vault::open()?;
     vault.cleanup_orphaned_sessions()?;
 
     // Create session: UUID dir + PID file + symlink
     let session = vault.create_session()?;
-    vault.symlink_target(&session, &target)?;
+    let info = vault.symlink_target(&session, &target)?;
 
-    // Build and fire obsidian:// URI
-    let session_name = format!("session-{}", session.id);
-    let uri = obsidian::build_open_uri(obsidian::VAULT_NAME, &session_name, &basename);
+    // Build and fire obsidian:// URI using the vault-relative path from symlink_target
+    let uri = obsidian::build_open_uri(obsidian::VAULT_NAME, &info.vault_relative_path);
 
     let launcher = obsidian::MacOsLauncher;
     obsidian::UriLauncher::launch(&launcher, &uri)?;

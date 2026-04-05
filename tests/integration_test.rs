@@ -11,7 +11,6 @@ impl UriLauncher for NoOpLauncher {
 
 #[test]
 fn test_full_session_lifecycle_file() {
-    // Set up: a real target file and a temporary vault
     let target_dir = TempDir::new().unwrap();
     let target_file = target_dir.path().join("readme.md");
     std::fs::write(&target_file, "# hello").unwrap();
@@ -19,24 +18,24 @@ fn test_full_session_lifecycle_file() {
     let vault_tmp = TempDir::new().unwrap();
     let vault = Vault::open_at(vault_tmp.path().to_path_buf()).unwrap();
 
-    // Create session
     let session = vault.create_session().unwrap();
     assert!(session.dir.exists());
 
-    // Symlink
-    let link = vault.symlink_target(&session, &target_file).unwrap();
-    assert!(link.exists(), "symlink should resolve");
-    let meta = std::fs::symlink_metadata(&link).unwrap();
-    assert!(meta.file_type().is_symlink());
+    let info = vault.symlink_target(&session, &target_file).unwrap();
 
-    // URI construction (no real Obsidian launch)
-    let session_name = format!("session-{}", session.id);
-    let uri = build_open_uri(VAULT_NAME, &session_name, "readme.md");
+    // For a file target: symlink points to parent dir, file is accessible within it
+    assert!(info.link_path.is_dir(), "link_path should resolve to a directory (parent dir symlink)");
+    let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
+    assert!(meta.file_type().is_symlink());
+    assert!(info.link_path.join("readme.md").exists(), "file reachable via parent dir symlink");
+
+    // vault_relative_path contains session/parent/file — used for URI
+    assert!(info.vault_relative_path.contains("readme.md"));
+    let uri = build_open_uri(VAULT_NAME, &info.vault_relative_path);
     assert!(uri.starts_with("obsidian://open?vault=vaultless-obsidian-vault&file="));
     assert!(uri.contains("readme.md"));
     NoOpLauncher.launch(&uri).unwrap();
 
-    // Cleanup
     vault.cleanup_session(&session).unwrap();
     assert!(!session.dir.exists(), "session dir should be gone");
 }
@@ -52,11 +51,15 @@ fn test_full_session_lifecycle_directory() {
     let vault = Vault::open_at(vault_tmp.path().to_path_buf()).unwrap();
 
     let session = vault.create_session().unwrap();
-    let link = vault.symlink_target(&session, &notes_dir).unwrap();
-    assert!(link.exists());
+    let info = vault.symlink_target(&session, &notes_dir).unwrap();
 
-    let meta = std::fs::symlink_metadata(&link).unwrap();
+    // For a directory target: symlink points directly to the dir
+    assert!(info.link_path.is_dir());
+    let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
     assert!(meta.file_type().is_symlink());
+
+    let session_name = format!("session-{}", session.id);
+    assert_eq!(info.vault_relative_path, format!("{}/my-notes", session_name));
 
     vault.cleanup_session(&session).unwrap();
     assert!(!session.dir.exists());
@@ -64,6 +67,7 @@ fn test_full_session_lifecycle_directory() {
 
 #[test]
 fn test_parallel_sessions_do_not_interfere() {
+    // Two files in the same parent dir — parallel sessions each get their own UUID session dir
     let target_dir = TempDir::new().unwrap();
     let file1 = target_dir.path().join("a.md");
     let file2 = target_dir.path().join("b.md");
@@ -80,7 +84,6 @@ fn test_parallel_sessions_do_not_interfere() {
     vault.symlink_target(&s1, &file1).unwrap();
     vault.symlink_target(&s2, &file2).unwrap();
 
-    // Clean up s1, s2 should survive
     vault.cleanup_session(&s1).unwrap();
     assert!(!s1.dir.exists());
     assert!(s2.dir.exists(), "s2 should still be alive");
@@ -94,18 +97,15 @@ fn test_orphan_cleanup_removes_dead_sessions() {
     let vault_tmp = TempDir::new().unwrap();
     let vault = Vault::open_at(vault_tmp.path().to_path_buf()).unwrap();
 
-    // Create two sessions: one with a dead PID, one live
     let dead_session = vault.create_session().unwrap();
-    std::fs::write(dead_session.pid_file(), "99999999").unwrap(); // dead PID
+    std::fs::write(dead_session.pid_file(), "99999999").unwrap();
 
     let live_session = vault.create_session().unwrap();
-    // live_session has real PID from create_session
 
     vault.cleanup_orphaned_sessions().unwrap();
 
     assert!(!dead_session.dir.exists(), "dead session should be cleaned up");
     assert!(live_session.dir.exists(), "live session should survive");
 
-    // Cleanup remaining
     vault.cleanup_session(&live_session).unwrap();
 }

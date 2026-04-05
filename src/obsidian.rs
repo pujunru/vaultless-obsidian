@@ -23,23 +23,22 @@ impl UriLauncher for MacOsLauncher {
     }
 }
 
-/// Builds an `obsidian://open` URI for a file inside a session directory.
+/// Builds an `obsidian://open` URI for a path inside the vault.
 ///
 /// # Arguments
 /// - `vault_name`: registered Obsidian vault name (e.g. "vaultless-obsidian-vault")
-/// - `session_name`: session directory name (e.g. "session-<uuid>")
-/// - `basename`: filename/dirname symlinked into the session dir (e.g. "notes.md")
+/// - `vault_relative_path`: path relative to vault root, using `/` as separator
+///   (e.g. "session-<uuid>/parent-dir/notes.md" or "session-<uuid>/mydir")
 ///
-/// # Returns
-/// URI like `obsidian://open?vault=vaultless-obsidian-vault&file=session-<uuid>/notes.md`
-pub fn build_open_uri(vault_name: &str, session_name: &str, basename: &str) -> String {
+/// Each path component is percent-encoded; `/` separators are preserved.
+pub fn build_open_uri(vault_name: &str, vault_relative_path: &str) -> String {
     let encoded_vault = urlencoding::encode(vault_name);
-    let encoded_session = urlencoding::encode(session_name);
-    let encoded_basename = urlencoding::encode(basename);
-    format!(
-        "obsidian://open?vault={}&file={}/{}",
-        encoded_vault, encoded_session, encoded_basename
-    )
+    let encoded_path: String = vault_relative_path
+        .split('/')
+        .map(|component| urlencoding::encode(component).into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("obsidian://open?vault={}&file={}", encoded_vault, encoded_path)
 }
 
 #[cfg(test)]
@@ -48,7 +47,7 @@ mod tests {
 
     #[test]
     fn test_build_open_uri_simple() {
-        let uri = build_open_uri("vaultless-obsidian-vault", "session-abc123", "notes.md");
+        let uri = build_open_uri("vaultless-obsidian-vault", "session-abc123/notes.md");
         assert_eq!(
             uri,
             "obsidian://open?vault=vaultless-obsidian-vault&file=session-abc123/notes.md"
@@ -56,21 +55,29 @@ mod tests {
     }
 
     #[test]
-    fn test_build_open_uri_encodes_spaces_in_basename() {
-        let uri = build_open_uri("vaultless-obsidian-vault", "session-abc123", "my notes.md");
+    fn test_build_open_uri_encodes_spaces_in_filename() {
+        let uri = build_open_uri("vaultless-obsidian-vault", "session-abc123/parent/my notes.md");
         assert!(uri.contains("my%20notes.md"), "uri was: {}", uri);
     }
 
     #[test]
     fn test_build_open_uri_encodes_vault_name() {
-        let uri = build_open_uri("my vault", "session-abc123", "file.md");
+        let uri = build_open_uri("my vault", "session-abc123/file.md");
         assert!(uri.contains("vault=my%20vault"), "uri was: {}", uri);
     }
 
     #[test]
-    fn test_build_open_uri_encodes_session_name() {
-        let uri = build_open_uri("vault", "session-a b c", "file.md");
-        assert!(uri.contains("session-a%20b%20c"), "uri was: {}", uri);
+    fn test_build_open_uri_three_component_path() {
+        let uri = build_open_uri("vault", "session-abc/parent dir/file.md");
+        assert!(uri.contains("parent%20dir/file.md"), "uri was: {}", uri);
+        assert!(uri.contains("file=session-abc/parent%20dir/file.md"), "uri was: {}", uri);
+    }
+
+    #[test]
+    fn test_build_open_uri_does_not_encode_slash_separator() {
+        let uri = build_open_uri("vault", "session-abc/dir/file.md");
+        // slashes between components must be literal, not %2F
+        assert!(uri.contains("session-abc/dir/file.md"), "uri was: {}", uri);
     }
 
     struct NoOpLauncher;
