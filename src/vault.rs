@@ -8,12 +8,12 @@ pub struct Vault {
     pub dir: PathBuf,
 }
 
-/// Result of creating a symlink for a session target.
-pub struct SymlinkInfo {
-    /// Absolute path to the symlink created in the session directory.
-    pub link_path: PathBuf,
-    /// Path relative to the vault root, ready for use in the obsidian:// URI `file=` parameter.
-    /// e.g. "session-<uuid>/parent-dir/notes.md" (file) or "session-<uuid>/mydir" (directory)
+/// Result of mounting a target into a session directory.
+pub struct MountInfo {
+    /// Absolute path to the entry created inside the session directory.
+    pub mount_path: PathBuf,
+    /// Path relative to the vault root, for use in the obsidian:// URI `file=` parameter.
+    /// e.g. "session-<uuid>/notes.md" or "session-<uuid>/mydir"
     pub vault_relative_path: String,
 }
 
@@ -45,30 +45,38 @@ impl Vault {
         Ok(session)
     }
 
-    /// Creates a real `_/` subdirectory inside the session dir, then symlinks the target
-    /// (file or directory) into it. Returns the vault-relative path for the obsidian:// URI.
+    /// Mounts the target directly into the session directory so Obsidian can index it.
     ///
-    /// Layout: `session-<uuid>/_/<basename> -> <target>`
-    /// `vault_relative_path = "session-<uuid>/_/<basename>"`
-    pub fn symlink_target(&self, session: &Session, target: &Path) -> Result<SymlinkInfo> {
+    /// - **File**: hard-linked into the session dir (hard links appear as regular files;
+    ///   Obsidian indexes them immediately). Falls back to copying if hard link fails (cross-device).
+    /// - **Directory**: recursively mirrors the directory tree under `session/<basename>/`,
+    ///   hard-linking every file. Obsidian indexes real files, not symlinks.
+    ///
+    /// Returns the vault-relative path for the obsidian:// URI.
+    pub fn mount_target(&self, session: &Session, target: &Path) -> Result<MountInfo> {
         let session_name = format!("session-{}", session.id);
-
-        let mount_dir = session.dir.join("_");
-        fs::create_dir_all(&mount_dir)
-            .with_context(|| format!("Failed to create mount dir: {}", mount_dir.display()))?;
 
         let basename = target
             .file_name()
             .context("Target path has no file name component")?;
-        let link_path = mount_dir.join(basename);
-        std::os::unix::fs::symlink(target, &link_path).with_context(|| {
-            format!("Failed to create symlink {} → {}", link_path.display(), target.display())
-        })?;
 
-        Ok(SymlinkInfo {
-            link_path,
-            vault_relative_path: format!("{}/_/{}", session_name, basename.to_string_lossy()),
-        })
+        if target.is_dir() {
+            let dest = session.dir.join(basename);
+            mirror_dir(target, &dest)
+                .with_context(|| format!("Failed to mirror directory {}", target.display()))?;
+            Ok(MountInfo {
+                mount_path: dest,
+                vault_relative_path: format!("{}/{}", session_name, basename.to_string_lossy()),
+            })
+        } else {
+            let dest = session.dir.join(basename);
+            hard_link_or_copy(target, &dest)
+                .with_context(|| format!("Failed to link/copy file {}", target.display()))?;
+            Ok(MountInfo {
+                mount_path: dest,
+                vault_relative_path: format!("{}/{}", session_name, basename.to_string_lossy()),
+            })
+        }
     }
 
     /// Removes a session directory and all its contents.
@@ -106,6 +114,35 @@ impl Vault {
     }
 }
 
+/// Hard-links `src` to `dest`. Falls back to copying if the hard link fails (e.g. cross-device).
+fn hard_link_or_copy(src: &Path, dest: &Path) -> Result<()> {
+    if fs::hard_link(src, dest).is_err() {
+        fs::copy(src, dest).with_context(|| {
+            format!("Failed to copy {} → {}", src.display(), dest.display())
+        })?;
+    }
+    Ok(())
+}
+
+/// Recursively mirrors `src_dir` into `dest_dir`, hard-linking (or copying) every file.
+/// Subdirectories are created as real directories. Symlinks in the source are skipped.
+fn mirror_dir(src_dir: &Path, dest_dir: &Path) -> Result<()> {
+    fs::create_dir_all(dest_dir)?;
+    for entry in fs::read_dir(src_dir)?.flatten() {
+        let src_path = entry.path();
+        let file_name = entry.file_name();
+        let dest_path = dest_dir.join(&file_name);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            mirror_dir(&src_path, &dest_path)?;
+        } else if file_type.is_file() {
+            hard_link_or_copy(&src_path, &dest_path)?;
+        }
+        // skip symlinks in source
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,14 +158,14 @@ mod tests {
     fn test_create_session_creates_dir() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
-        assert!(session.dir.exists(), "session dir should exist");
+        assert!(session.dir.exists());
     }
 
     #[test]
     fn test_create_session_writes_pid_file() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
-        assert!(session.pid_file().exists(), ".pid file should exist");
+        assert!(session.pid_file().exists());
     }
 
     #[test]
@@ -140,83 +177,103 @@ mod tests {
     }
 
     #[test]
-    fn test_symlink_target_file() {
+    fn test_mount_target_file_creates_hard_link() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
 
-        let target_dir = TempDir::new().unwrap();
-        let target_file = target_dir.path().join("notes.md");
-        std::fs::write(&target_file, "# hello").unwrap();
+        let src_dir = TempDir::new().unwrap();
+        let src_file = src_dir.path().join("notes.md");
+        fs::write(&src_file, "# hello").unwrap();
 
-        let info = vault.symlink_target(&session, &target_file).unwrap();
+        let info = vault.mount_target(&session, &src_file).unwrap();
 
-        // link_path should be session/_/notes.md — a symlink to the file
-        let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
-        assert!(meta.file_type().is_symlink());
-        assert!(info.link_path.exists(), "symlink should resolve");
+        // mount_path is a real file (hard link), not a symlink
+        let meta = fs::symlink_metadata(&info.mount_path).unwrap();
+        assert!(!meta.file_type().is_symlink(), "should be a hard link, not a symlink");
+        assert!(info.mount_path.is_file());
 
-        // _ dir is real
-        assert!(session.dir.join("_").is_dir());
+        // content is accessible
+        assert_eq!(fs::read_to_string(&info.mount_path).unwrap(), "# hello");
 
         let session_name = format!("session-{}", session.id);
-        assert_eq!(info.vault_relative_path, format!("{}/_/notes.md", session_name));
+        assert_eq!(info.vault_relative_path, format!("{}/notes.md", session_name));
     }
 
     #[test]
-    fn test_symlink_target_directory() {
+    fn test_mount_target_file_edit_propagates_to_original() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
 
-        let target_dir = TempDir::new().unwrap();
-        let sub = target_dir.path().join("mydir");
-        std::fs::create_dir(&sub).unwrap();
+        let src_dir = TempDir::new().unwrap();
+        let src_file = src_dir.path().join("edit.md");
+        fs::write(&src_file, "original").unwrap();
 
-        let info = vault.symlink_target(&session, &sub).unwrap();
+        let info = vault.mount_target(&session, &src_file).unwrap();
+        fs::write(&info.mount_path, "edited").unwrap();
 
-        let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
-        assert!(meta.file_type().is_symlink());
-        assert!(info.link_path.is_dir());
+        // Edit via mount propagates back to original (shared inode)
+        assert_eq!(fs::read_to_string(&src_file).unwrap(), "edited");
+    }
+
+    #[test]
+    fn test_mount_target_directory_mirrors_files() {
+        let (_tmp, vault) = make_vault();
+        let session = vault.create_session().unwrap();
+
+        let src_dir = TempDir::new().unwrap();
+        let notes = src_dir.path().join("notes");
+        fs::create_dir(&notes).unwrap();
+        fs::write(notes.join("a.md"), "a").unwrap();
+        fs::write(notes.join("b.md"), "b").unwrap();
+        let sub = notes.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("c.md"), "c").unwrap();
+
+        let info = vault.mount_target(&session, &notes).unwrap();
+
+        assert!(info.mount_path.is_dir());
+        // All files present as real files
+        assert!(info.mount_path.join("a.md").is_file());
+        assert!(info.mount_path.join("b.md").is_file());
+        assert!(info.mount_path.join("sub/c.md").is_file());
+        // None are symlinks
+        assert!(!fs::symlink_metadata(info.mount_path.join("a.md")).unwrap().file_type().is_symlink());
 
         let session_name = format!("session-{}", session.id);
-        assert_eq!(info.vault_relative_path, format!("{}/_/mydir", session_name));
+        assert_eq!(info.vault_relative_path, format!("{}/notes", session_name));
     }
 
     #[test]
     fn test_cleanup_session_removes_dir() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
-        assert!(session.dir.exists());
-
         vault.cleanup_session(&session).unwrap();
-        assert!(!session.dir.exists(), "session dir should be gone after cleanup");
+        assert!(!session.dir.exists());
     }
 
     #[test]
     fn test_cleanup_orphaned_sessions_removes_dead_pid() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
-        std::fs::write(session.pid_file(), "99999999").unwrap();
-
+        fs::write(session.pid_file(), "99999999").unwrap();
         vault.cleanup_orphaned_sessions().unwrap();
-        assert!(!session.dir.exists(), "orphaned session should be removed");
+        assert!(!session.dir.exists());
     }
 
     #[test]
     fn test_cleanup_orphaned_sessions_leaves_live_pid() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
-
         vault.cleanup_orphaned_sessions().unwrap();
-        assert!(session.dir.exists(), "live session should NOT be removed");
+        assert!(session.dir.exists());
     }
 
     #[test]
     fn test_cleanup_orphaned_sessions_removes_no_pid_file() {
         let (_tmp, vault) = make_vault();
         let orphan = vault.dir.join("session-orphan-nopid");
-        std::fs::create_dir_all(&orphan).unwrap();
-
+        fs::create_dir_all(&orphan).unwrap();
         vault.cleanup_orphaned_sessions().unwrap();
-        assert!(!orphan.exists(), "session with no .pid should be removed");
+        assert!(!orphan.exists());
     }
 }

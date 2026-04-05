@@ -19,18 +19,15 @@ fn test_full_session_lifecycle_file() {
     let vault = Vault::open_at(vault_tmp.path().to_path_buf()).unwrap();
 
     let session = vault.create_session().unwrap();
-    assert!(session.dir.exists());
+    let info = vault.mount_target(&session, &target_file).unwrap();
 
-    let info = vault.symlink_target(&session, &target_file).unwrap();
+    // Hard link — real file, not a symlink
+    let meta = std::fs::symlink_metadata(&info.mount_path).unwrap();
+    assert!(!meta.file_type().is_symlink(), "should be a hard link, not a symlink");
+    assert!(info.mount_path.is_file());
 
-    // For a file target: link is at session/_/readme.md, symlink resolves to real file
-    let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
-    assert!(meta.file_type().is_symlink());
-    assert!(info.link_path.exists(), "symlink should resolve");
-
-    // vault_relative_path is session-<uuid>/_/readme.md
     let session_name = format!("session-{}", session.id);
-    assert_eq!(info.vault_relative_path, format!("{}/_/readme.md", session_name));
+    assert_eq!(info.vault_relative_path, format!("{}/readme.md", session_name));
 
     let uri = build_open_uri(VAULT_NAME, &info.vault_relative_path);
     assert!(uri.starts_with("obsidian://open?vault=vaultless-obsidian-vault&file="));
@@ -38,7 +35,9 @@ fn test_full_session_lifecycle_file() {
     NoOpLauncher.launch(&uri).unwrap();
 
     vault.cleanup_session(&session).unwrap();
-    assert!(!session.dir.exists(), "session dir should be gone");
+    assert!(!session.dir.exists());
+    // Original file untouched
+    assert!(target_file.exists());
 }
 
 #[test]
@@ -52,23 +51,24 @@ fn test_full_session_lifecycle_directory() {
     let vault = Vault::open_at(vault_tmp.path().to_path_buf()).unwrap();
 
     let session = vault.create_session().unwrap();
-    let info = vault.symlink_target(&session, &notes_dir).unwrap();
+    let info = vault.mount_target(&session, &notes_dir).unwrap();
 
-    // For a directory target: link is at session/_/my-notes
-    assert!(info.link_path.is_dir());
-    let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
-    assert!(meta.file_type().is_symlink());
+    // Directory mirrored with real files
+    assert!(info.mount_path.is_dir());
+    assert!(info.mount_path.join("file.md").is_file());
+    assert!(!std::fs::symlink_metadata(info.mount_path.join("file.md")).unwrap().file_type().is_symlink());
 
     let session_name = format!("session-{}", session.id);
-    assert_eq!(info.vault_relative_path, format!("{}/_/my-notes", session_name));
+    assert_eq!(info.vault_relative_path, format!("{}/my-notes", session_name));
 
     vault.cleanup_session(&session).unwrap();
     assert!(!session.dir.exists());
+    // Originals untouched
+    assert!(notes_dir.join("file.md").exists());
 }
 
 #[test]
 fn test_parallel_sessions_do_not_interfere() {
-    // Two files in the same parent dir — parallel sessions each get their own UUID session dir
     let target_dir = TempDir::new().unwrap();
     let file1 = target_dir.path().join("a.md");
     let file2 = target_dir.path().join("b.md");
@@ -82,12 +82,12 @@ fn test_parallel_sessions_do_not_interfere() {
     let s2 = vault.create_session().unwrap();
     assert_ne!(s1.dir, s2.dir);
 
-    vault.symlink_target(&s1, &file1).unwrap();
-    vault.symlink_target(&s2, &file2).unwrap();
+    vault.mount_target(&s1, &file1).unwrap();
+    vault.mount_target(&s2, &file2).unwrap();
 
     vault.cleanup_session(&s1).unwrap();
     assert!(!s1.dir.exists());
-    assert!(s2.dir.exists(), "s2 should still be alive");
+    assert!(s2.dir.exists());
 
     vault.cleanup_session(&s2).unwrap();
     assert!(!s2.dir.exists());
@@ -105,8 +105,8 @@ fn test_orphan_cleanup_removes_dead_sessions() {
 
     vault.cleanup_orphaned_sessions().unwrap();
 
-    assert!(!dead_session.dir.exists(), "dead session should be cleaned up");
-    assert!(live_session.dir.exists(), "live session should survive");
+    assert!(!dead_session.dir.exists());
+    assert!(live_session.dir.exists());
 
     vault.cleanup_session(&live_session).unwrap();
 }
