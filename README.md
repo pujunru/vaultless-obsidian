@@ -24,6 +24,12 @@ Then in Obsidian choose **Open folder as vault** and select that directory. Afte
 cargo install --path .
 ```
 
+This installs the binary to `~/.cargo/bin/vaultless-obsidian`. Make sure that directory is on your `PATH` (standard with Rust/cargo). If not, add this to your `~/.zshrc` or `~/.bashrc`:
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+```
+
 ## Usage
 
 ```bash
