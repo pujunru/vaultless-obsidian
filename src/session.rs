@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use anyhow::{Context, Result};
 
@@ -8,7 +8,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(vault_dir: &PathBuf) -> Self {
+    pub fn new(vault_dir: &Path) -> Self {
         let id = Uuid::new_v4();
         let dir = vault_dir.join(format!("session-{}", id));
         Session { id, dir }
@@ -26,7 +26,7 @@ impl Session {
     }
 
     /// Read PID from a session directory's .pid file.
-    pub fn read_pid(session_dir: &PathBuf) -> Option<u32> {
+    pub fn read_pid(session_dir: &Path) -> Option<u32> {
         let content = std::fs::read_to_string(session_dir.join(".pid")).ok()?;
         content.trim().parse().ok()
     }
