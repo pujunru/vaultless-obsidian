@@ -23,11 +23,11 @@ fn run() -> Result<()> {
     let vault = vault::Vault::open()?;
     vault.cleanup_orphaned_sessions()?;
 
-    // Create session: UUID dir + PID file + symlink
+    // Create session: UUID dir + PID file + hard-linked file (or mirrored dir)
     let session = vault.create_session()?;
-    let info = vault.symlink_target(&session, &target)?;
+    let info = vault.mount_target(&session, &target)?;
 
-    // Build and fire obsidian:// URI using the vault-relative path from symlink_target
+    // Build and fire obsidian:// URI
     let uri = obsidian::build_open_uri(obsidian::VAULT_NAME, &info.vault_relative_path);
 
     let launcher = obsidian::MacOsLauncher;
