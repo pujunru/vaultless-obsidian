@@ -23,14 +23,15 @@ fn test_full_session_lifecycle_file() {
 
     let info = vault.symlink_target(&session, &target_file).unwrap();
 
-    // For a file target: symlink points to parent dir, file is accessible within it
-    assert!(info.link_path.is_dir(), "link_path should resolve to a directory (parent dir symlink)");
+    // For a file target: link is at session/_/readme.md, symlink resolves to real file
     let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
     assert!(meta.file_type().is_symlink());
-    assert!(info.link_path.join("readme.md").exists(), "file reachable via parent dir symlink");
+    assert!(info.link_path.exists(), "symlink should resolve");
 
-    // vault_relative_path contains session/parent/file — used for URI
-    assert!(info.vault_relative_path.contains("readme.md"));
+    // vault_relative_path is session-<uuid>/_/readme.md
+    let session_name = format!("session-{}", session.id);
+    assert_eq!(info.vault_relative_path, format!("{}/_/readme.md", session_name));
+
     let uri = build_open_uri(VAULT_NAME, &info.vault_relative_path);
     assert!(uri.starts_with("obsidian://open?vault=vaultless-obsidian-vault&file="));
     assert!(uri.contains("readme.md"));
@@ -53,13 +54,13 @@ fn test_full_session_lifecycle_directory() {
     let session = vault.create_session().unwrap();
     let info = vault.symlink_target(&session, &notes_dir).unwrap();
 
-    // For a directory target: symlink points directly to the dir
+    // For a directory target: link is at session/_/my-notes
     assert!(info.link_path.is_dir());
     let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
     assert!(meta.file_type().is_symlink());
 
     let session_name = format!("session-{}", session.id);
-    assert_eq!(info.vault_relative_path, format!("{}/my-notes", session_name));
+    assert_eq!(info.vault_relative_path, format!("{}/_/my-notes", session_name));
 
     vault.cleanup_session(&session).unwrap();
     assert!(!session.dir.exists());

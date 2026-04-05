@@ -45,59 +45,30 @@ impl Vault {
         Ok(session)
     }
 
-    /// Creates a symlink inside the session directory and returns the vault-relative path
-    /// to use in the obsidian:// URI.
+    /// Creates a real `_/` subdirectory inside the session dir, then symlinks the target
+    /// (file or directory) into it. Returns the vault-relative path for the obsidian:// URI.
     ///
-    /// - **Directory target**: symlinks the directory directly.
-    ///   `vault_relative_path = "session-<uuid>/<dirname>"`
-    ///
-    /// - **File target**: symlinks the *parent directory* (Obsidian follows dir symlinks but
-    ///   not file symlinks for indexing). The URI navigates to the specific file within it.
-    ///   `vault_relative_path = "session-<uuid>/<parent-dir>/<filename>"`
+    /// Layout: `session-<uuid>/_/<basename> -> <target>`
+    /// `vault_relative_path = "session-<uuid>/_/<basename>"`
     pub fn symlink_target(&self, session: &Session, target: &Path) -> Result<SymlinkInfo> {
         let session_name = format!("session-{}", session.id);
 
-        if target.is_dir() {
-            let basename = target
-                .file_name()
-                .context("Target directory path has no file name component")?;
-            let link_path = session.dir.join(basename);
-            std::os::unix::fs::symlink(target, &link_path).with_context(|| {
-                format!("Failed to create symlink {} → {}", link_path.display(), target.display())
-            })?;
-            Ok(SymlinkInfo {
-                link_path,
-                vault_relative_path: format!(
-                    "{}/{}",
-                    session_name,
-                    basename.to_string_lossy()
-                ),
-            })
-        } else {
-            // Symlink the parent directory so Obsidian indexes the files within it.
-            let parent = target
-                .parent()
-                .context("Target file has no parent directory")?;
-            let parent_name = parent
-                .file_name()
-                .context("Target file's parent directory has no name (filesystem root?)")?;
-            let file_name = target
-                .file_name()
-                .context("Target file path has no file name component")?;
-            let link_path = session.dir.join(parent_name);
-            std::os::unix::fs::symlink(parent, &link_path).with_context(|| {
-                format!("Failed to create symlink {} → {}", link_path.display(), parent.display())
-            })?;
-            Ok(SymlinkInfo {
-                link_path,
-                vault_relative_path: format!(
-                    "{}/{}/{}",
-                    session_name,
-                    parent_name.to_string_lossy(),
-                    file_name.to_string_lossy()
-                ),
-            })
-        }
+        let mount_dir = session.dir.join("_");
+        fs::create_dir_all(&mount_dir)
+            .with_context(|| format!("Failed to create mount dir: {}", mount_dir.display()))?;
+
+        let basename = target
+            .file_name()
+            .context("Target path has no file name component")?;
+        let link_path = mount_dir.join(basename);
+        std::os::unix::fs::symlink(target, &link_path).with_context(|| {
+            format!("Failed to create symlink {} → {}", link_path.display(), target.display())
+        })?;
+
+        Ok(SymlinkInfo {
+            link_path,
+            vault_relative_path: format!("{}/_/{}", session_name, basename.to_string_lossy()),
+        })
     }
 
     /// Removes a session directory and all its contents.
@@ -169,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn test_symlink_target_file_symlinks_parent_dir() {
+    fn test_symlink_target_file() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
 
@@ -179,25 +150,20 @@ mod tests {
 
         let info = vault.symlink_target(&session, &target_file).unwrap();
 
-        // The symlink created should be to the PARENT directory, not the file
+        // link_path should be session/_/notes.md — a symlink to the file
         let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
-        assert!(meta.file_type().is_symlink(), "link_path should be a symlink");
-        assert!(info.link_path.is_dir(), "link_path should resolve to a directory");
+        assert!(meta.file_type().is_symlink());
+        assert!(info.link_path.exists(), "symlink should resolve");
 
-        // The file should be accessible through the symlinked parent dir
-        assert!(info.link_path.join("notes.md").exists(), "file should be reachable via parent symlink");
+        // _ dir is real
+        assert!(session.dir.join("_").is_dir());
 
-        // vault_relative_path should include parent dir AND filename
-        let parent_name = target_dir.path().file_name().unwrap().to_string_lossy();
         let session_name = format!("session-{}", session.id);
-        assert_eq!(
-            info.vault_relative_path,
-            format!("{}/{}/notes.md", session_name, parent_name)
-        );
+        assert_eq!(info.vault_relative_path, format!("{}/_/notes.md", session_name));
     }
 
     #[test]
-    fn test_symlink_target_directory_symlinks_dir_directly() {
+    fn test_symlink_target_directory() {
         let (_tmp, vault) = make_vault();
         let session = vault.create_session().unwrap();
 
@@ -209,10 +175,10 @@ mod tests {
 
         let meta = std::fs::symlink_metadata(&info.link_path).unwrap();
         assert!(meta.file_type().is_symlink());
-        assert!(info.link_path.is_dir(), "should resolve to a directory");
+        assert!(info.link_path.is_dir());
 
         let session_name = format!("session-{}", session.id);
-        assert_eq!(info.vault_relative_path, format!("{}/mydir", session_name));
+        assert_eq!(info.vault_relative_path, format!("{}/_/mydir", session_name));
     }
 
     #[test]
